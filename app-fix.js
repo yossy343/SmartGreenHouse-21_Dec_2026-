@@ -1,7 +1,7 @@
 // app-fix.js : load AFTER app.js. Remove the <script> line to undo.
 
 // ติดตั้ง LED แล้วค่อยเปลี่ยนเป็น true
-const COUNT_SUPPLEMENT_IN_TOTAL = false;
+const COUNT_SUPPLEMENT_IN_TOTAL = true;
 
 // 1) ไม่นับ Sensor 2 ในยอดรวม
 const originalProcess = processHistoryData;
