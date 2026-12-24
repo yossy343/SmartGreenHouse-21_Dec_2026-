@@ -110,3 +110,316 @@ saveDailySummaryToDB = async function (greenhouseId, dateStr, stats) {
     dliTarget = current;
     return saving;
 };
+
+
+// =====================================================
+// 5) เมนูเลือกช่วงเวลากราฟ: ทั้งวัน / ±1 ชม. / ±3 ชม.
+//    (±ชม. ใช้เฉพาะเมื่อดูข้อมูลของวันนี้)
+// =====================================================
+let chartWindow = "all";   // "all" | "1" | "3"
+
+(function addChartWindowMenu() {
+    const modeGroup = document.getElementById("displayModeSelect")?.closest(".form-group");
+    if (!modeGroup || document.getElementById("chartWindowSelect")) return;
+
+    const group = document.createElement("div");
+    group.className = "form-group";
+    group.innerHTML = `
+        <label for="chartWindowSelect">ช่วงเวลากราฟ (เฉพาะวันนี้):</label>
+        <select id="chartWindowSelect">
+            <option value="all">ทั้งวัน</option>
+            <option value="1">±1 ชั่วโมง จากเวลาปัจจุบัน</option>
+            <option value="3">±3 ชั่วโมง จากเวลาปัจจุบัน</option>
+        </select>`;
+    modeGroup.after(group);
+
+    group.querySelector("select").addEventListener("change", function () {
+        chartWindow = this.value;
+        const processed = processHistoryData(historyData);
+        drawLightChart(processed);
+        drawDLIChart(processed);
+    });
+})();
+
+const HOUR_MS = 3600000;
+const THAI_OFFSET_MS = 7 * HOUR_MS;
+
+function getChartRange() {
+    const base = getTimeScaleRange(selectedDate);
+    if (chartWindow === "all" || selectedDate !== getTodayThailand()) {
+        return { startMs: base.startMs, endMs: base.endMs, totalMs: base.totalMs, isWindow: false };
+    }
+    const span = Number(chartWindow) * HOUR_MS;
+    const now = Date.now();
+    return { startMs: now - span, endMs: now + span, totalMs: 2 * span, isWindow: true };
+}
+
+function thaiClock(ms) {
+    return new Intl.DateTimeFormat("en-GB", {
+        timeZone: TIME_ZONE, hour: "2-digit", minute: "2-digit", hour12: false
+    }).format(new Date(ms));
+}
+
+function getChartTicks(range) {
+    if (!range.isWindow) {
+        const day = selectedDate || getTodayThailand();
+        return ["05:00", "08:00", "11:00", "14:00", "17:00", "20:00", "23:00"].map(label => ({
+            label, ms: new Date(`${day}T${label}:00+07:00`).getTime()
+        }));
+    }
+    const step = chartWindow === "1" ? 30 * 60000 : HOUR_MS;
+    const ticks = [];
+    for (let ms = Math.ceil(range.startMs / step) * step; ms <= range.endMs; ms += step) {
+        ticks.push({ label: thaiClock(ms), ms });
+    }
+    return ticks;
+}
+
+function getProfileMap() {
+    const map = {};
+    (targetProfileData || []).forEach(item => { map[Number(item.hour)] = Number(item.target_ppfd) || 0; });
+    return map;
+}
+
+// ค่า Target PPFD สูงสุดของชั่วโมงที่อยู่ในช่วงที่แสดง
+function getProfileMaxInRange(range) {
+    const map = getProfileMap();
+    let max = 0;
+    let t = Math.floor((range.startMs + THAI_OFFSET_MS) / HOUR_MS) * HOUR_MS - THAI_OFFSET_MS;
+    for (; t < range.endMs; t += HOUR_MS) {
+        max = Math.max(max, map[new Date(t + THAI_OFFSET_MS).getUTCHours()] || 0);
+    }
+    return max;
+}
+
+function drawProfileSteps(ctx, range, xOf, yOf) {
+    if (!targetProfileData || targetProfileData.length === 0) return;
+    const map = getProfileMap();
+
+    ctx.save();
+    ctx.strokeStyle = "#ff5722";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+
+    let started = false, lastY = 0;
+    let t = Math.floor((range.startMs + THAI_OFFSET_MS) / HOUR_MS) * HOUR_MS - THAI_OFFSET_MS;
+    for (; t < range.endMs; t += HOUR_MS) {
+        const hour = new Date(t + THAI_OFFSET_MS).getUTCHours();
+        const x1 = xOf(Math.max(t, range.startMs));
+        const x2 = xOf(Math.min(t + HOUR_MS, range.endMs));
+        const y = yOf(map[hour] || 0);
+        if (!started) {
+            ctx.moveTo(x1, y);
+            started = true;
+        } else {
+            ctx.lineTo(x1, lastY);
+            ctx.lineTo(x1, y);
+        }
+        ctx.lineTo(x2, y);
+        lastY = y;
+    }
+    ctx.stroke();
+    ctx.restore();
+}
+
+function drawNowMarker(ctx, range, xOf, top, chartH) {
+    const now = Date.now();
+    if (selectedDate !== getTodayThailand() || now < range.startMs || now > range.endMs) return false;
+    const x = xOf(now);
+    ctx.save();
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x, top);
+    ctx.lineTo(x, top + chartH);
+    ctx.stroke();
+    ctx.restore();
+    return true;
+}
+
+function drawSeriesClipped(ctx, data, seriesList, range, xOf, yOf, box) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(box.left, box.top, box.chartW, box.chartH);
+    ctx.clip();
+
+    seriesList.forEach(s => {
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        let started = false;
+        data.forEach(d => {
+            const t = new Date(d.timestamp).getTime();
+            if (t < range.startMs - 600000 || t > range.endMs + 600000) return;
+            const x = xOf(t);
+            const y = yOf(Number(d[s.key]) || 0);
+            if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+        });
+        ctx.stroke();
+    });
+    ctx.restore();
+}
+
+function drawAxes(ctx, box, range, yMin, yMax, decimals, withVerticalGrid) {
+    const { left, right, top, chartW, chartH, width, height } = box;
+
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+        const y = top + (chartH * i / 4);
+        const val = yMax - (yMax - yMin) * i / 4;
+        ctx.beginPath();
+        ctx.moveTo(left, y);
+        ctx.lineTo(width - right, y);
+        ctx.stroke();
+
+        ctx.fillStyle = "#4a5568";
+        ctx.font = "12px Segoe UI, Arial";
+        ctx.textAlign = "right";
+        ctx.fillText(val.toFixed(decimals), left - 8, y + 4);
+    }
+
+    ctx.fillStyle = "#4a5568";
+    ctx.font = "12px Segoe UI, Arial";
+    ctx.textAlign = "center";
+    getChartTicks(range).forEach(tick => {
+        const x = left + ((tick.ms - range.startMs) / range.totalMs) * chartW;
+        ctx.fillText(tick.label, x, height - 10);
+        if (withVerticalGrid) {
+            ctx.save();
+            ctx.strokeStyle = "#f1f5f9";
+            ctx.beginPath();
+            ctx.moveTo(x, top);
+            ctx.lineTo(x, top + chartH);
+            ctx.stroke();
+            ctx.restore();
+        }
+    });
+}
+
+function chartBox(width, height) {
+    const left = 60, right = 20, top = 35, bottom = 40;
+    return { left, right, top, bottom, width, height, chartW: width - left - right, chartH: height - top - bottom };
+}
+
+function visibleData(data, range) {
+    return (data || []).filter(d => {
+        const t = new Date(d.timestamp).getTime();
+        return t >= range.startMs - 600000 && t <= range.endMs + 600000;
+    });
+}
+
+drawLightChart = function (data) {
+    const canvas = document.getElementById("lightChart");
+    const engine = prepareCanvas(canvas);
+    if (!engine) return;
+    const { ctx, width, height } = engine;
+    const box = chartBox(width, height);
+    const range = getChartRange();
+
+    let seriesList = [];
+    if (selectedDisplayMode === "combined") {
+        seriesList.push({ name: "Combined PPFD", color: "#1976d2", key: "ppfd_total" });
+    } else if (selectedDisplayMode === "natural") {
+        seriesList.push({ name: "Sensor 1 (Natural)", color: "#f39c12", key: "ppfd_natural" });
+    } else if (selectedDisplayMode === "supplement") {
+        seriesList.push({ name: "Sensor 2 (Supplement)", color: "#9b59b6", key: "ppfd_supplement" });
+    } else {
+        seriesList.push({ name: "Sensor 1 (Natural)", color: "#f39c12", key: "ppfd_natural" });
+        seriesList.push({ name: "Sensor 2 (Supplement)", color: "#9b59b6", key: "ppfd_supplement" });
+        seriesList.push({ name: "Combined PPFD", color: "#1976d2", key: "ppfd_total" });
+    }
+
+    const visible = visibleData(data, range);
+    let maxVal = 10;
+    visible.forEach(d => seriesList.forEach(s => { maxVal = Math.max(maxVal, Number(d[s.key]) || 0); }));
+    if (range.isWindow) {
+        maxVal = Math.max(maxVal, getProfileMaxInRange(range)) * 1.1;
+    }
+
+    const xOf = ms => box.left + Math.max(0, Math.min(1, (ms - range.startMs) / range.totalMs)) * box.chartW;
+    const yOf = v => box.top + box.chartH * (1 - Math.max(0, Math.min(1, v / maxVal)));
+
+    drawAxes(ctx, box, range, 0, maxVal, 1, true);
+    drawProfileSteps(ctx, range, xOf, yOf);
+    drawSeriesClipped(ctx, visible, seriesList, range, xOf, yOf, box);
+    const hasNow = drawNowMarker(ctx, range, xOf, box.top, box.chartH);
+
+    const legendItems = [...seriesList];
+    if (targetProfileData && targetProfileData.length > 0) {
+        legendItems.push({ name: "Target Profile (PPFD)", color: "#ff5722", dashed: true });
+    }
+    if (hasNow && range.isWindow) legendItems.push({ name: "ตอนนี้", color: "#94a3b8", dashed: true });
+    drawLegend(ctx, legendItems);
+};
+
+drawDLIChart = function (data) {
+    const canvas = document.getElementById("dliChart");
+    const engine = prepareCanvas(canvas);
+    if (!engine) return;
+    const { ctx, width, height } = engine;
+    const box = chartBox(width, height);
+    const range = getChartRange();
+
+    let seriesList = [];
+    if (selectedDisplayMode === "combined") {
+        seriesList.push({ name: "Combined DLI", color: "#2e7d32", key: "dli_today_calc" });
+    } else if (selectedDisplayMode === "natural") {
+        seriesList.push({ name: "Sensor 1 DLI", color: "#e67e22", key: "dli_natural_calc" });
+    } else if (selectedDisplayMode === "supplement") {
+        seriesList.push({ name: "Sensor 2 DLI", color: "#8e44ad", key: "dli_supplement_calc" });
+    } else {
+        seriesList.push({ name: "Sensor 1 DLI", color: "#e67e22", key: "dli_natural_calc" });
+        seriesList.push({ name: "Sensor 2 DLI", color: "#8e44ad", key: "dli_supplement_calc" });
+        seriesList.push({ name: "Combined DLI", color: "#2e7d32", key: "dli_today_calc" });
+    }
+
+    const visible = visibleData(data, range);
+    let yMin = 0;
+    let yMax = dliTarget || 15;
+
+    if (range.isWindow) {
+        // ขยายสเกลให้เห็นการเปลี่ยนแปลงของช่วงนี้
+        let lo = Infinity, hi = -Infinity;
+        visible.forEach(d => seriesList.forEach(s => {
+            const v = Number(d[s.key]) || 0;
+            lo = Math.min(lo, v);
+            hi = Math.max(hi, v);
+        }));
+        if (!Number.isFinite(lo)) { lo = 0; hi = dliTarget || 15; }
+        const pad = Math.max((hi - lo) * 0.15, 0.01);
+        yMin = Math.max(0, lo - pad);
+        yMax = hi + pad;
+    } else {
+        visible.forEach(d => seriesList.forEach(s => { yMax = Math.max(yMax, Number(d[s.key]) || 0); }));
+    }
+
+    const spanY = yMax - yMin;
+    const xOf = ms => box.left + Math.max(0, Math.min(1, (ms - range.startMs) / range.totalMs)) * box.chartW;
+    const yOf = v => box.top + box.chartH * (1 - Math.max(0, Math.min(1, (v - yMin) / spanY)));
+
+    drawAxes(ctx, box, range, yMin, yMax, spanY < 2 ? 3 : 1, false);
+
+    // เส้น Target DLI (วาดเมื่อยังอยู่ในช่วงสเกลที่แสดง)
+    if (dliTarget >= yMin && dliTarget <= yMax) {
+        const targetY = yOf(dliTarget);
+        ctx.save();
+        ctx.strokeStyle = "#e11d48";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.moveTo(box.left, targetY);
+        ctx.lineTo(width - box.right, targetY);
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    drawSeriesClipped(ctx, visible, seriesList, range, xOf, yOf, box);
+    const hasNow = drawNowMarker(ctx, range, xOf, box.top, box.chartH);
+
+    const legendItems = [...seriesList, { name: `Target (${dliTarget} DLI)`, color: "#e11d48", dashed: true }];
+    if (hasNow && range.isWindow) legendItems.push({ name: "ตอนนี้", color: "#94a3b8", dashed: true });
+    drawLegend(ctx, legendItems);
+};
