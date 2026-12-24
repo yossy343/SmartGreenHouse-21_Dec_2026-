@@ -245,9 +245,20 @@ function drawSeriesClipped(ctx, data, seriesList, range, xOf, yOf, box) {
     ctx.rect(box.left, box.top, box.chartW, box.chartH);
     ctx.clip();
 
-    seriesList.forEach(s => {
+    // ถ้า Combined เท่ากับ Sensor 1 (ไม่นับ Sensor 2) เส้นจะซ้อนกัน
+    // จึงวาด Combined ก่อนด้วยเส้นหนาโปร่ง แล้ววาดเส้นอื่นทับ
+    const isCombined = s => s.key === "ppfd_total" || s.key === "dli_today_calc";
+    const overlapping = !COUNT_SUPPLEMENT_IN_TOTAL && seriesList.length > 1;
+    const ordered = overlapping
+        ? [...seriesList.filter(isCombined), ...seriesList.filter(s => !isCombined(s))]
+        : seriesList;
+
+    ordered.forEach(s => {
+        const thick = overlapping && isCombined(s);
+        ctx.save();
         ctx.strokeStyle = s.color;
-        ctx.lineWidth = 2;
+        ctx.lineWidth = thick ? 7 : 2;
+        ctx.globalAlpha = thick ? 0.4 : 1;
         ctx.beginPath();
         let started = false;
         data.forEach(d => {
@@ -258,6 +269,7 @@ function drawSeriesClipped(ctx, data, seriesList, range, xOf, yOf, box) {
             if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
         });
         ctx.stroke();
+        ctx.restore();
     });
     ctx.restore();
 }
