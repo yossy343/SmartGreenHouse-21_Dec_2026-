@@ -3,17 +3,48 @@
 // ติดตั้ง LED แล้วค่อยเปลี่ยนเป็น true
 const COUNT_SUPPLEMENT_IN_TOTAL = true;
 
-// 1) ไม่นับ Sensor 2 ในยอดรวม
+// ใช้ยอด DLI สะสมที่บอร์ดบันทึกไว้ (คอลัมน์ dli_today) เป็นค่าหลัก
+// เพราะบอร์ดใช้ค่านี้ตัดสินใจเปิดปิด LED ทำให้เว็บ ฐานข้อมูล และสถานะ LED ตรงกัน
+// ตั้งเป็น false เพื่อกลับไปคำนวณบนเว็บเหมือนเดิม
+const USE_BOARD_DLI = true;
+
+// 1) คำนวณยอดรวม (ใช้ค่าจากบอร์ด และเลือกว่านับ Sensor 2 หรือไม่)
 const originalProcess = processHistoryData;
+
+function applyBoardDLI(rows) {
+    let lastNatural = null;
+    let lastSupplement = null;
+
+    return rows.map(d => {
+        const hasValue = d.dli_today !== null && d.dli_today !== undefined &&
+                         Number.isFinite(Number(d.dli_today));
+        if (hasValue) {
+            if (d.light_role === "supplement") lastSupplement = Number(d.dli_today);
+            else lastNatural = Number(d.dli_today);
+        }
+        return {
+            ...d,
+            dli_natural_calc: lastNatural ?? d.dli_natural_calc,
+            dli_supplement_calc: lastSupplement ?? d.dli_supplement_calc
+        };
+    });
+}
+
 processHistoryData = function (rawData) {
-    const rows = originalProcess(rawData);
-    if (COUNT_SUPPLEMENT_IN_TOTAL) return rows;
-    return rows.map(d => ({
-        ...d,
-        lux_total: d.lux_natural,
-        ppfd_total: d.ppfd_natural,
-        dli_today_calc: d.dli_natural_calc
-    }));
+    let rows = originalProcess(rawData);
+    if (USE_BOARD_DLI) rows = applyBoardDLI(rows);
+
+    return rows.map(d => {
+        if (COUNT_SUPPLEMENT_IN_TOTAL) {
+            return { ...d, dli_today_calc: d.dli_natural_calc + d.dli_supplement_calc };
+        }
+        return {
+            ...d,
+            lux_total: d.lux_natural,
+            ppfd_total: d.ppfd_natural,
+            dli_today_calc: d.dli_natural_calc
+        };
+    });
 };
 
 // 2) ป้ายแสดงวันที่ที่เลือก
